@@ -8,7 +8,8 @@ of DOS-era games, not sampled/wavetable playback.
 
 It's built to be tiny. Stripped x86-64 builds come in at about
 **50 KB** with OSS only, 58 KB with OSS and TinyALSA, and 66 KB with
-the PulseAudio/PipeWire backend as well (the default).
+the PulseAudio/PipeWire backend as well (the default). A static 32-bit
+build linked against uClibc, with all three backends, is about 89 KB.
 
 ## Why
 
@@ -119,9 +120,26 @@ On i386 the Makefile links statically.
 - No General MIDI loudness normalization; playback volume follows
   whatever each file's CC7/velocity data specifies
 
+## Built-in instrument bank
+
+`mop.bnk`, compiled into the binary, is the General MIDI bank of the
+Miles Audio Interface Library (AIL) as shipped with Star Control 3
+(Legend Entertainment, 1996): the "Fat Man" 2-operator set by
+George Sanger's Team Fat, which many AIL games used (Albion, Settlers 2,
+Sensible Soccer and others). It was taken from `sc3.opl` in
+[adlmidi](https://github.com/bisqwit/adlmidi/tree/master/fm_banks/opl_files)
+and converted to BNK with OPL3 Bank Editor 1.5.1. libADLMIDI lists it
+as "AIL (The Fat Man 2op set, default AIL)"; OPL3 Bank Editor's
+`fat2.op3` holds the same set.
+
+The bank has no stated license, and mop's zlib license does not cover it:
+anyone who needs a bank with clear terms can load another with `-b`
+or replace `mop.bnk` before building.
+
 ## License
 
-mop is licensed under the zlib license, see [LICENSE](LICENSE).
+mop's source is licensed under the zlib license, see
+[LICENSE](LICENSE). The built-in bank is not; see above.
 
 Bundled dependencies carry their own licenses:
 

@@ -30,3 +30,6 @@ bundled libraries keep their own licenses:
   mmidi/                        zlib, see mmidi/LICENSE
   opal/                         MIT, see opal/LICENSE and
                                 opal/THIRD_PARTY_LICENSES.md
+  mop.bnk                       not covered: the AIL "Fat Man" GM bank
+                                from Star Control 3, no stated license
+                                (see README.md)
