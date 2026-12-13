@@ -42,8 +42,8 @@
  * ./mop -r 00000101030F050001030F000000000001040D0700020400000001010000 -n "60,64,67" -d 1500
  *
  * Usage:
- *     	mop song.mid [instruments.bnk]
- *     	mop -b instruments.bnk song.mid
+ *     	mop song.mid [instruments.bnk|instruments.op3]
+ *     	mop -b instruments.op3 song.mid
  *
  * Supports:
  *     	MIDI format 0/1/2, RIFF RMID
@@ -58,7 +58,8 @@
  *     	tempo
  *
  * Instrument bank:
- *     	Standard AdLib BNK format.
+ *     	Standard AdLib BNK format, or a Junglevision .op3 bank
+ *     	(2- and 4-operator instruments, chosen by content, not name).
  *
  * opal:
  * 	   	https://github.com/RealBitdancer/opal (MIT)
@@ -123,13 +124,27 @@ static void adlib_getsample(int16_t *buf, Bits n) {
 #define PERC_BASE		163	// Percussion instruments start at this index in the bank
 #define SYNTH_CHANNELS 	2	// physical output is always stereo
 
+/*
+ * One instrument, in OPL register values, whatever bank format it came
+ * from. op[0], op[1] are the operators of the first channel (modulator,
+ * carrier), op[2], op[3] those of the second channel of a 4-operator pair.
+ * Each holds the values for registers 20h, 40h, 60h, 80h and E0h.
+ * c0[] are the feedback/connection values (C0h) without the stereo bits.
+ */
 typedef struct {
-    uint8_t data[30];
-} BNK_INSTRUMENT;
+    uint8_t op[4][5];
+    uint8_t c0[2];
+    uint8_t four_op;    /* 1: a 4-operator instrument (OPL3 only) */
+    uint8_t perc_note;  /* drums: the note to play, 0 = the MIDI note */
+} INSTRUMENT;
+
+enum { R20, R40, R60, R80, RE0 };
 
 typedef struct {
-    BNK_INSTRUMENT inst[MAX_PROGRAMS];
-    int count;
+    INSTRUMENT inst[MAX_PROGRAMS];
+    int count;              /* melodic programs: 0 .. count-1 */
+    int16_t drum[128];      /* drum note -> index in inst[], -1 = none */
+    int has_four_op;
 } BANK;
 
 typedef struct {
@@ -140,10 +155,12 @@ typedef struct {
     int velocity;
     unsigned long age;
     int prog;
+    int four_op;            /* this voice uses its channel and channel + 3 */
 } VOICE;
 
 static BANK bank;
 static VOICE voices[MAX_VOICES];
+static uint8_t four_op_mask;    /* register 104h: pairs in 4-operator mode */
 
 static uint8_t program[16];
 static uint8_t volume[16];
@@ -157,13 +174,6 @@ static unsigned long voice_age;
 
 extern const unsigned char _binary_mop_bnk_start[];
 extern const unsigned char _binary_mop_bnk_end[];
-
-
-static uint8_t percussion_program(int note) {
-    if (note < 35 || note > 81)
-        return PERC_BASE; // fallback to first drum
-    return (uint8_t)(PERC_BASE + (note - 35));
-}
 
 static int is_percussion_channel(int ch) {	// Helper to check if a channel is percussion
     return ch == 9; // MIDI channel 10
@@ -202,138 +212,9 @@ static uint32_t le32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-// BNK
-/*
- * Standard AdLib BNK:
- *
- * header:
- *     1  major
- *     1  minor
- *     6  "ADLIB-"
- *     2  numUsed
- *     2  numInstruments
- *     4  offsetName
- *     4  offsetData
- *     8  reserved
- *
- * name entry:
- *     2  index
- *     1  flags
- *     9  name
- *
- * packed timbre:
- *     2  percussive / voice
- *    13  modulator OPLREGS
- *    13  carrier OPLREGS
- *     1  modulator waveform
- *     1  carrier waveform
- *
- * total = 30 bytes.
- */
-
-#define BNK_HEADER_SIZE 28
-#define BNK_NAME_SIZE   12
-#define BNK_INST_SIZE   30
-
-static int load_bnk_memory(const uint8_t *buf, size_t size) {
-    const uint8_t *hdr;
-    const uint8_t *names;
-    const uint8_t *data;
-    uint16_t num_instruments;
-    uint32_t offset_name;
-    uint32_t offset_data;
-    size_t names_size;
-    size_t data_size;
-    size_t i;
-    int count = 0;
-
-    if (size < BNK_HEADER_SIZE)
-        return -1;
-
-    hdr = buf;
-
-    if (memcmp(hdr + 2, "ADLIB-", 6) != 0)
-        return -1;
-
-    num_instruments = le16(hdr + 10);
-    offset_name = le32(hdr + 12);
-    offset_data = le32(hdr + 16);
-
-    names_size = (size_t)num_instruments * BNK_NAME_SIZE;
-    data_size = (size_t)num_instruments * BNK_INST_SIZE;
-
-    if ((size_t)offset_name > size ||
-        names_size > size - (size_t)offset_name)
-        return -1;
-
-    if ((size_t)offset_data > size ||
-        data_size > size - (size_t)offset_data)
-        return -1;
-
-    names = buf + offset_name;
-    data = buf + offset_data;
-
-    for (i = 0; i < num_instruments && count < MAX_PROGRAMS; i++) {
-
-        const uint8_t *entry;
-        uint16_t midi_index;
-        entry = names + i * BNK_NAME_SIZE;
-        midi_index = le16(entry);
-
-        if (midi_index >= num_instruments)
-            continue;
-
-        // HMI version 0.0 banks such as melodic.bnk have valid instruments with flags == 0
-        if ((hdr[0] == 0 && hdr[1] == 0) || entry[2] != 0) {
-			if (count >= MAX_PROGRAMS)
-				break;
-            memcpy(bank.inst[count].data, data + (size_t)midi_index * BNK_INST_SIZE, BNK_INST_SIZE);
-            count++;
-        }
-    }
-    bank.count = count;
-    return count ? 0 : -1;
-}
-
-static int load_bnk(const char *filename) {
-    FILE *fp;
-    uint8_t *buf;
-    long len;
-    int ret;
-    fp = fopen(filename, "rb");
-    if (!fp) {
-        perror(filename);
-        return -1;
-    }
-    if (fseek(fp, 0, SEEK_END) < 0) {
-        fclose(fp);
-        return -1;
-    }
-    len = ftell(fp);
-    if (len < 0) {
-        fclose(fp);
-        return -1;
-    }
-    rewind(fp);
-    buf = malloc((size_t)len);
-    if (!buf) {
-        fclose(fp);
-        return -1;
-    }
-    if (fread(buf, 1, (size_t)len, fp) != (size_t)len) {
-        free(buf);
-        fclose(fp);
-        return -1;
-    }
-    fclose(fp);
-    ret = load_bnk_memory(buf, (size_t)len);
-    free(buf);
-    return ret;
-}
-
 // OPL instrument
 /*
- * OPLREGS offsets inside each 13-byte operator:
+ * OPLREGS offsets inside each 13-byte BNK operator:
  *
  * 0  ksl
  * 1  multiple
@@ -387,6 +268,240 @@ static uint8_t opl_regc0(const uint8_t *o) {
     return (uint8_t)(((o[2] & 7) << 1) | (o[12] ? 0 : 1));
 }
 
+/* a 30-byte BNK timbre (also the -r test instrument) as an INSTRUMENT */
+static void bnk_to_instrument(const uint8_t *p, INSTRUMENT *in) {
+    const uint8_t *o;
+    int k;
+
+    memset(in, 0, sizeof *in);
+    for (k = 0; k < 2; k++) {
+        o = p + 2 + 13 * k;
+        in->op[k][R20] = opl_reg20(o);
+        in->op[k][R40] = opl_reg40(o);
+        in->op[k][R60] = opl_reg60(o);
+        in->op[k][R80] = opl_reg80(o);
+        in->op[k][RE0] = p[28 + k] & 7;
+    }
+    in->c0[0] = opl_regc0(p + 2);
+}
+
+// BNK
+/*
+ * Standard AdLib BNK:
+ *
+ * header:
+ *     1  major
+ *     1  minor
+ *     6  "ADLIB-"
+ *     2  numUsed
+ *     2  numInstruments
+ *     4  offsetName
+ *     4  offsetData
+ *     8  reserved
+ *
+ * name entry:
+ *     2  index
+ *     1  flags
+ *     9  name
+ *
+ * packed timbre:
+ *     2  percussive / voice
+ *    13  modulator OPLREGS
+ *    13  carrier OPLREGS
+ *     1  modulator waveform
+ *     1  carrier waveform
+ *
+ * total = 30 bytes.
+ *
+ * Drums: the drum for note n (35..81) is instrument PERC_BASE + n - 35;
+ * other notes play the first drum.
+ */
+
+#define BNK_HEADER_SIZE 28
+#define BNK_NAME_SIZE   12
+#define BNK_INST_SIZE   30
+
+static int load_bnk_memory(const uint8_t *buf, size_t size) {
+    const uint8_t *hdr;
+    const uint8_t *names;
+    const uint8_t *data;
+    uint16_t num_instruments;
+    uint32_t offset_name;
+    uint32_t offset_data;
+    size_t names_size;
+    size_t data_size;
+    size_t i;
+    int count = 0;
+    int n;
+
+    if (size < BNK_HEADER_SIZE)
+        return -1;
+
+    hdr = buf;
+
+    if (memcmp(hdr + 2, "ADLIB-", 6) != 0)
+        return -1;
+
+    num_instruments = le16(hdr + 10);
+    offset_name = le32(hdr + 12);
+    offset_data = le32(hdr + 16);
+
+    names_size = (size_t)num_instruments * BNK_NAME_SIZE;
+    data_size = (size_t)num_instruments * BNK_INST_SIZE;
+
+    if ((size_t)offset_name > size ||
+        names_size > size - (size_t)offset_name)
+        return -1;
+
+    if ((size_t)offset_data > size ||
+        data_size > size - (size_t)offset_data)
+        return -1;
+
+    names = buf + offset_name;
+    data = buf + offset_data;
+
+    memset(&bank, 0, sizeof bank);
+    for (i = 0; i < num_instruments && count < MAX_PROGRAMS; i++) {
+        const uint8_t *entry;
+        uint16_t midi_index;
+        entry = names + i * BNK_NAME_SIZE;
+        midi_index = le16(entry);
+
+        if (midi_index >= num_instruments)
+            continue;
+
+        // HMI version 0.0 banks such as melodic.bnk have valid instruments with flags == 0
+        if ((hdr[0] == 0 && hdr[1] == 0) || entry[2] != 0) {
+            bnk_to_instrument(data + (size_t)midi_index * BNK_INST_SIZE, &bank.inst[count]);
+            count++;
+        }
+    }
+    bank.count = count;
+    for (n = 0; n < 128; n++) {
+        int prog = n >= 35 && n <= 81 ? PERC_BASE + n - 35 : PERC_BASE;
+        bank.drum[n] = (int16_t)(prog < count ? prog : 0);
+    }
+    return count ? 0 : -1;
+}
+
+// OP3
+/*
+ * Junglevision patch file (.op3), as written by the Windows 9x OPL3
+ * drivers and OPL3 Bank Editor:
+ *
+ * header:
+ *    32  "Junglevision Patch File\x1a", zero padded
+ *     2  melodic count
+ *     2  percussion count
+ *     2  first melodic program
+ *     2  first drum note
+ *
+ * then the melodic and the percussion records, 24 bytes each:
+ *     1  0 = 2-operator, 1 = 4-operator
+ *     1  drums: the note to play the drum at
+ *     5  operator 1: 20h, 40h, 60h, 80h, E0h
+ *     1  C0h of the first channel (feedback, connection 1)
+ *     5  operator 2
+ *     5  operator 3
+ *     1  C0h of the second channel (connection 2)
+ *     5  operator 4
+ *
+ * Melodic program p is record p - first melodic; the drum for note n is
+ * percussion record n - first drum note. In mop's bank the melodic
+ * programs are 0..127 and the drums follow from 128.
+ */
+
+#define OP3_HEADER_SIZE 40
+#define OP3_INST_SIZE   24
+
+static void op3_to_instrument(const uint8_t *p, INSTRUMENT *in) {
+    memset(in, 0, sizeof *in);
+    memcpy(in->op[0], p + 2, 5);
+    in->c0[0] = p[7] & 0x0f;
+    memcpy(in->op[1], p + 8, 5);
+    memcpy(in->op[2], p + 13, 5);
+    in->c0[1] = p[18] & 0x0f;
+    memcpy(in->op[3], p + 19, 5);
+    in->four_op = p[0] == 1;
+    in->perc_note = p[1] & 0x7f;
+}
+
+static int load_op3_memory(const uint8_t *buf, size_t size) {
+    static const char magic[] = "Junglevision Patch File\x1a";
+    unsigned melodic, percussion, first_melodic, first_drum, i;
+    const uint8_t *p;
+
+    if (size < OP3_HEADER_SIZE || memcmp(buf, magic, sizeof magic - 1) != 0)
+        return -1;
+
+    melodic = le16(buf + 32);
+    percussion = le16(buf + 34);
+    first_melodic = le16(buf + 36);
+    first_drum = le16(buf + 38);
+
+    if (first_melodic + melodic > 128 || first_drum + percussion > 128 ||
+        (size - OP3_HEADER_SIZE) / OP3_INST_SIZE < melodic + percussion)
+        return -1;
+
+    memset(&bank, 0, sizeof bank);
+    memset(bank.drum, 0xff, sizeof bank.drum);      /* -1: no drum */
+
+    p = buf + OP3_HEADER_SIZE;
+    for (i = 0; i < melodic; i++, p += OP3_INST_SIZE)
+        op3_to_instrument(p, &bank.inst[first_melodic + i]);
+    for (i = 0; i < percussion; i++, p += OP3_INST_SIZE) {
+        op3_to_instrument(p, &bank.inst[128 + first_drum + i]);
+        bank.drum[first_drum + i] = (int16_t)(128 + first_drum + i);
+    }
+    for (i = 0; i < MAX_PROGRAMS; i++)
+        bank.has_four_op |= bank.inst[i].four_op;
+
+    bank.count = 128;
+    return melodic + percussion ? 0 : -1;
+}
+
+static int load_bank_memory(const uint8_t *buf, size_t size) {
+    if (load_op3_memory(buf, size) == 0)
+        return 0;
+    return load_bnk_memory(buf, size);
+}
+
+static int load_bank(const char *filename) {
+    FILE *fp;
+    uint8_t *buf;
+    long len;
+    int ret;
+    fp = fopen(filename, "rb");
+    if (!fp) {
+        perror(filename);
+        return -1;
+    }
+    if (fseek(fp, 0, SEEK_END) < 0) {
+        fclose(fp);
+        return -1;
+    }
+    len = ftell(fp);
+    if (len < 0) {
+        fclose(fp);
+        return -1;
+    }
+    rewind(fp);
+    buf = malloc((size_t)len);
+    if (!buf) {
+        fclose(fp);
+        return -1;
+    }
+    if (fread(buf, 1, (size_t)len, fp) != (size_t)len) {
+        free(buf);
+        fclose(fp);
+        return -1;
+    }
+    fclose(fp);
+    ret = load_bank_memory(buf, (size_t)len);
+    free(buf);
+    return ret;
+}
+
 static int pan_to_stereo_mode(uint8_t pan_val) {
     if (pan_val < 48)
         return 1; // left only
@@ -395,43 +510,35 @@ static int pan_to_stereo_mode(uint8_t pan_val) {
     return 3;     // center (both)
 }
 
+/* registers of operator k (0..3) of a voice: operators 2 and 3 are the
+   modulator and carrier of the second channel of the pair (voice + 3) */
+static unsigned op_reg(int voice, int k, unsigned reg) {
+    int ch = voice + (k >= 2 ? 3 : 0);
+    return BANK(ch) + reg + ((k & 1) ? car_base : mod_base)[ch % 9];
+}
+
 static void load_opl_instrument(int voice, int prog, int channel) {
-	(void)channel;
-    const uint8_t *p;
-    const uint8_t *mod;
-    const uint8_t *car;
-		
-    if (prog < 0 || prog >= bank.count)
+    static const uint8_t regs[5] = { 0x20, 0x40, 0x60, 0x80, 0xe0 };
+    const INSTRUMENT *in;
+    int k, r, n, mode;
+    uint8_t stereo = 0;
+
+    if (prog < 0 || prog >= MAX_PROGRAMS)
         prog = 0;
+    in = &bank.inst[prog];
+    n = voices[voice].four_op ? 4 : 2;
 
-    p = bank.inst[prog].data;
+    for (k = 0; k < n; k++)
+        for (r = 0; r < 5; r++)
+            adlib_write(op_reg(voice, k, regs[r]), in->op[k][r]);
 
-    mod = p + 2;
-    car = p + 15;
-
-    adlib_write(MODR(voice, 0x20), opl_reg20(mod));
-    adlib_write(MODR(voice, 0x40), opl_reg40(mod));
-    adlib_write(MODR(voice, 0x60), opl_reg60(mod));
-    adlib_write(MODR(voice, 0x80), opl_reg80(mod));
-    adlib_write(MODR(voice, 0xe0), p[28] & 7);
-
-    adlib_write(CARR(voice, 0x20), opl_reg20(car));
-    adlib_write(CARR(voice, 0x40), opl_reg40(car));
-    adlib_write(CARR(voice, 0x60), opl_reg60(car));
-    adlib_write(CARR(voice, 0x80), opl_reg80(car));
-    adlib_write(CARR(voice, 0xe0), p[29] & 7);
-
-
-	uint8_t con;
-    con = opl_regc0(mod);
-    
     // Add stereo select bits based on channel pan
-    int mode = pan_to_stereo_mode(pan[channel]);
-    // Clear old stereo bits (4 and 5)
-    con &= ~0x30;	//needed?
-	if (mode & 1) con |= 0x10; // left
-	if (mode & 2) con |= 0x20; // right
-	adlib_write(CHR(voice, 0xc0), con);
+    mode = pan_to_stereo_mode(pan[channel]);
+    if (mode & 1) stereo |= 0x10; // left
+    if (mode & 2) stereo |= 0x20; // right
+    adlib_write(CHR(voice, 0xc0), (in->c0[0] & 0x0f) | stereo);
+    if (n == 4)
+        adlib_write(CHR(voice + 3, 0xc0), (in->c0[1] & 0x0f) | stereo);
 }
 
 // OPL note frequency
@@ -471,6 +578,14 @@ static void note_frequency(int note, int bend, int *fnum, int *block) {
     *block = b;
 }
 
+/* the note a voice sounds at: drums with a fixed note (.op3) use it */
+static int voice_pitch_note(int voice) {
+    const INSTRUMENT *in = &bank.inst[voices[voice].prog];
+    if (is_percussion_channel(voices[voice].channel) && in->perc_note)
+        return in->perc_note;
+    return voices[voice].note;
+}
+
 static void opl_note(int voice, int note, int bend, int on) {
     int fnum;
     int block;
@@ -480,15 +595,35 @@ static void opl_note(int voice, int note, int bend, int on) {
     adlib_write(CHR(voice, 0xb0), ((fnum >> 8) & 3) | ((block & 7) << 2) | (on ? 0x20 : 0));
 }
 
+static void voice_key(int voice, int on) {
+    opl_note(voice, voice_pitch_note(voice), pitch[voices[voice].channel], on);
+}
+
+/*
+ * Which operators are heard (carriers), as a bit mask of op[]:
+ *   2-op:  connection 0: FM, op 1 -> op 2      carrier 2
+ *          connection 1: AM, op 1 + op 2       carriers 1, 2
+ *   4-op (connection of the first channel, of the second):
+ *          0,0: 1 -> 2 -> 3 -> 4               carrier 4
+ *          1,0: 1 + (2 -> 3 -> 4)              carriers 1, 4
+ *          0,1: (1 -> 2) + (3 -> 4)            carriers 2, 4
+ *          1,1: 1 + (2 -> 3) + 4               carriers 1, 3, 4
+ */
+static unsigned carriers(const INSTRUMENT *in, int four_op) {
+    static const uint8_t four[4] = { 0x8, 0x9, 0xa, 0xd };
+    int c1 = in->c0[0] & 1, c2 = in->c0[1] & 1;
+    if (four_op)
+        return four[c1 | c2 << 1];
+    return c1 ? 0x3 : 0x2;
+}
+
 // Volume
 static void set_volume(int voice) {
-    const uint8_t *p;
-    const uint8_t *car;
-    int level;
-    int amp;
+    const INSTRUMENT *in;
+    unsigned mask;
+    int amp, k;
 
-    p = bank.inst[voices[voice].prog].data;
-    car = p + 15;
+    in = &bank.inst[voices[voice].prog];
 
     if (is_percussion_channel(voices[voice].channel)) {
         // Percussion: ignore channel volume/expression, use velocity only,
@@ -501,14 +636,19 @@ static void set_volume(int voice) {
         amp = amp * expression[voices[voice].channel] / 127;
         amp = amp * voices[voice].velocity / 127;
     }
-    // Convert amplitude to additional TL attenuation
-    level = car[8] & 63;
-    level += (127 - amp) * 63 / 127;
 
-    if (level > 63)
-        level = 63;
-
-    adlib_write(CARR(voice, 0x40), ((car[0] & 3) << 6) | level);
+    // Convert amplitude to additional TL attenuation on every carrier
+    mask = carriers(in, voices[voice].four_op);
+    for (k = 0; k < 4; k++) {
+        int level;
+        if (!(mask & (1u << k)))
+            continue;
+        level = in->op[k][R40] & 63;
+        level += (127 - amp) * 63 / 127;
+        if (level > 63)
+            level = 63;
+        adlib_write(op_reg(voice, k, 0x40), (in->op[k][R40] & 0xc0) | level);
+    }
 }
 
 // Voices
@@ -525,60 +665,134 @@ static int find_voice(int channel, int note) {
 }
 
 static void voice_free(int v) {
-    opl_note(v, voices[v].note, pitch[voices[v].channel], 0);
+    voice_key(v, 0);
     voices[v].active = 0;
     voices[v].released = 0;
     voices[v].age = ++voice_age;   // age now = time of release
 }
 
-static int alloc_voice(void) {
+/*
+ * 4-operator voices. OPL3 pairs channel c with c + 3 for c = 0, 1, 2 of
+ * each register bank (channels 0-2 and 9-11 here). While a pair is in
+ * 4-operator mode (its bit in 104h) the voice lives in its first channel;
+ * the second channel belongs to that voice.
+ */
+static int pair_first(int ch) {
+    int i = ch % 9;
+    return i < 3 ? ch : i < 6 ? ch - 3 : -1;
+}
+
+static unsigned pair_bit(int first) {
+    return 1u << ((first >= 9 ? 3 : 0) + first % 9);
+}
+
+static void set_four_op(int first, int on) {
+    uint8_t m = on ? four_op_mask | pair_bit(first) : four_op_mask & ~pair_bit(first);
+    if (m != four_op_mask) {
+        four_op_mask = m;
+        adlib_write(0x104, m);
+    }
+}
+
+/* the voice that has channel ch: the pair's first channel in 4-op mode */
+static int channel_owner(int ch) {
+    int first = pair_first(ch);
+    if (first >= 0 && (four_op_mask & pair_bit(first)))
+        return first;
+    return ch;
+}
+
+/* 1 if voice a should be taken before voice b: silent first (longest
+   silent), then sustain-held ones, then the oldest */
+static int take_before(int a, int b) {
+    if (voices[a].active != voices[b].active)
+        return !voices[a].active;
+    if (!voices[a].active)
+        return voices[a].age < voices[b].age;
+    if (voices[a].released != voices[b].released)
+        return voices[a].released > voices[b].released;
+    return voices[a].age < voices[b].age;
+}
+
+static void take(int v) {
+    if (voices[v].active)
+        voice_free(v);
+}
+
+static int alloc_voice(int four_op) {
     int i, best = -1;
 
-    // free voice that has been silent longest
-    for (i = 0; i < MAX_VOICES; i++)
-        if (!voices[i].active && (best < 0 || voices[i].age < voices[best].age))
-            best = i;
-    if (best >= 0)
+    if (four_op) {
+        /* a pair: judged by the more recently used of its two channels */
+        static const int firsts[6] = { 0, 1, 2, 9, 10, 11 };
+        int best_keep = -1;
+        for (i = 0; i < 6; i++) {
+            int a = channel_owner(firsts[i]), b = channel_owner(firsts[i] + 3);
+            int keep = take_before(a, b) ? b : a;   /* the one we'd rather keep */
+            if (best < 0 || take_before(keep, best_keep)) {
+                best = firsts[i];
+                best_keep = keep;
+            }
+        }
+        take(channel_owner(best));
+        take(channel_owner(best + 3));
+        voices[best + 3].active = 0;
+        set_four_op(best, 1);
         return best;
-        
+    }
+
+    /* with 4-op instruments in the bank, keep pairs free for them while
+       the six channels outside pairs (6-8, 15-17) have room */
+    int spare = 0;
+    if (bank.has_four_op)
+        for (i = 0; i < MAX_VOICES; i++)
+            if (pair_first(i) < 0 && !voices[i].active)
+                spare = 1;
+    for (i = 0; i < MAX_VOICES; i++) {
+        int v = channel_owner(i);
+        if (spare && pair_first(i) >= 0)
+            continue;
+        if (best < 0 || take_before(v, best))
+            best = v;
+    }
+
     // debug
-    // static unsigned steals;
-	// steals++; fprintf(stderr, "steal #%u\n", steals);
+    // if (voices[best].active) fprintf(stderr, "steal voice %d\n", best);
 
-    // steal: sustain-held voices first, then the oldest
-    for (i = 0; i < MAX_VOICES; i++)
-        if (best < 0 ||
-            voices[i].released > voices[best].released ||
-            (voices[i].released == voices[best].released &&
-             voices[i].age < voices[best].age))
-            best = i;
-
-    voice_free(best);
+    take(best);
+    if (voices[best].four_op) {
+        /* the pair goes back to two 2-op channels: hand out its first */
+        voices[best].four_op = 0;
+        set_four_op(best, 0);
+    }
     return best;
 }
 
 static void note_on(int channel, int note, int velocity) {
     int v;
-	int prog;
+    int prog;
+    int four_op;
 
     v = find_voice(channel, note);
 
     if (v >= 0) {
-        opl_note(v, note, pitch[channel], 0);
+        voice_key(v, 0);
         voices[v].active = 0;
     }
 
-    v = alloc_voice();
- 
 	if (is_percussion_channel(channel)) {
 		// Ignore program[channel]
-		prog = percussion_program(note);
+		prog = bank.drum[note & 127];
+        if (prog < 0)
+            return;         // no drum for this note in the bank
     } else {
         prog = program[channel];
     }
-    if (prog >= bank.count)   /* a small bank may have no drums: keep voices[].prog valid */
+    if (prog >= MAX_PROGRAMS)
         prog = 0;
-    load_opl_instrument(v, prog, channel);
+
+    four_op = bank.inst[prog].four_op;
+    v = alloc_voice(four_op);
 
     voices[v].active = 1;
     voices[v].released = 0;
@@ -587,9 +801,11 @@ static void note_on(int channel, int note, int velocity) {
     voices[v].velocity = velocity;
     voices[v].age = ++voice_age;
     voices[v].prog = prog;
-    
+    voices[v].four_op = four_op;
+
+    load_opl_instrument(v, prog, channel);
     set_volume(v);
-    opl_note(v, note, pitch[channel], 1);
+    voice_key(v, 1);
 }
 
 static void note_off(int channel, int note) {
@@ -603,7 +819,7 @@ static void note_off(int channel, int note) {
         voices[v].released = 1;
         return;
     }
-    opl_note(v, note, pitch[channel], 0);
+    voice_key(v, 0);
     voices[v].active = 0;
 }
 
@@ -612,7 +828,7 @@ static void release_sustain(int channel) {
 
     for (i = 0; i < MAX_VOICES; i++) {
         if (voices[i].active && voices[i].channel == channel && voices[i].released) {
-            opl_note(i, voices[i].note, pitch[channel], 0);
+            voice_key(i, 0);
             voices[i].active = 0;
         }
     }
@@ -622,7 +838,7 @@ static void all_notes_off(int channel) {
     int i;
     for (i = 0; i < MAX_VOICES; i++) {
         if (voices[i].active && voices[i].channel == channel) {
-            opl_note(i, voices[i].note, pitch[channel], 0);
+            voice_key(i, 0);
             voices[i].active = 0;
         }
     }
@@ -633,7 +849,7 @@ static void set_pitch(int channel, int value) {
     pitch[channel] = value - 8192;
     for (i = 0; i < MAX_VOICES; i++) {
         if (voices[i].active && voices[i].channel == channel) {
-            opl_note(i, voices[i].note, pitch[channel], 1);
+            voice_key(i, 1);
         }
     }
 }
@@ -686,7 +902,8 @@ static void init_state(void) {
     int i;
 
     memset(voices, 0, sizeof(voices));
-	
+    four_op_mask = 0;
+
     for (i = 0; i < 16; i++) {
         program[i] = 0;
         volume[i] = 127;
@@ -725,6 +942,7 @@ static void reset_channels(void) {
         if (voices[i].active)
             voice_free(i);   // keys off + clears the voice as in the allocator
     init_state();            // program/volume/expression/sustain/pitch/pan back to defaults
+    adlib_write(0x104, 0);   // no 4-operator pairs
 }
 
 static void render_until(double seconds, uint64_t *rendered) {
@@ -770,140 +988,18 @@ static int parse_note_list(const char *str, int *notes, int max_notes) {
     return count;
 }
 
-static void test_play_chord(const uint8_t inst_data[30], const int *notes, int note_count, int duration_ms) {
-    if (note_count <= 0 || note_count > MAX_VOICES) {
-        fprintf(stderr, "Invalid chord: %d notes (max %d)\n", note_count, MAX_VOICES);
-        return;
-    }
+/* test mode: bank.inst[0] played on MIDI channel 1 at full volume and
+   velocity, held for duration_ms, then 500 ms of release */
+static void test_play_notes(const int *notes, int note_count, int duration_ms) {
+    int i;
 
-    // 1. Copy instrument to bank slot 0
-    memcpy(bank.inst[0].data, inst_data, 30);
-    bank.count = 1;
-
-    // 2. Chip & Mode Init
-    adlib_init(SAMPLE_RATE);
-
-    adlib_write(0x105, 0x01); // OPL3 mode
-    adlib_write(0x01, 0x20);  // Waveform Select
-    adlib_write(0xBD, 0x00);  // Melodic mode
-
-    // 3. Channel & Voice state
     init_state();
-    volume[0] = 127;
-    expression[0] = 127;
-    pan[0] = 64; // Center
-    pitch[0] = 0;
-
-    // 4. Allocate voices and key on each note
-    for (int i = 0; i < note_count; i++) {
-        int v = i; // Use voices 0,1,2,... for chord notes
-
-        voices[v].active = 1;
-        voices[v].released = 0;
-        voices[v].channel = 0;
-        voices[v].note = notes[i];
-        voices[v].velocity = 127;
-        voices[v].prog = 0;
-
-        load_opl_instrument(v, 0, 0);
-        set_volume(v);
-        opl_note(v, notes[i], 0, 1);
-    }
-
-    // 5. Audio loop: Hold duration
-    uint64_t hold_frames = ((uint64_t)duration_ms * SAMPLE_RATE) / 1000;
-    uint64_t release_frames = ((uint64_t)500 * SAMPLE_RATE) / 1000;
-    uint64_t total_frames = hold_frames + release_frames;
-    uint64_t rendered = 0;
-    int keyed_off = 0;
-
-    while (rendered < total_frames) {
-        if (!keyed_off && rendered >= hold_frames) {
-            // Key off all chord voices
-            for (int i = 0; i < note_count; i++) {
-                opl_note(i, notes[i], 0, 0);
-            }
-            keyed_off = 1;
-        }
-
-        uint64_t remaining = total_frames - rendered;
-        size_t n = remaining > AUDIO_BUFFER ? AUDIO_BUFFER : (size_t)remaining;
-
-        int16_t buffer[AUDIO_BUFFER * 2];
-        adlib_getsample(buffer, (Bits)n);
-
-        if (audio_write(buffer, (int)n) < 0) {
-            perror("audio_write");
-            exit(1);
-        }
-
-        rendered += n;
-    }
-
-    // Deactivate all voices
-    for (int i = 0; i < note_count; i++) {
-        voices[i].active = 0;
-    }
-}
-
-static void test_play_instrument(const uint8_t inst_data[30], int note, int duration_ms) {
-    // 1. Copy the instrument timbre into slot 0
-    memcpy(bank.inst[0].data, inst_data, 30);
-    bank.count = 1;
-
-    // 2. Set channel 0 controller state
-    init_state();
-    volume[0] = 127;
-    expression[0] = 127;
-    pan[0] = 64; // use either 0 or 127 _NOT_ 63
-    pitch[0] = 0;
-
-	// 3. Setup voice 0
-    voices[0].active = 1;
-    voices[0].released = 0;
-    voices[0].channel = 0;
-    voices[0].note = note;
-    voices[0].velocity = 127;	// Full velocity
-    voices[0].prog = 0;
-
-    // 4. Program OPL registers & set volume attenuation
-    load_opl_instrument(0, 0, 0);
-    set_volume(0);
-
-    // 5. Key on
-    opl_note(0, note, 0, 1);
-    
-    // 6. Audio loop: Note sustain duration
-    uint64_t hold_frames = ((uint64_t)duration_ms * SAMPLE_RATE) / 1000;
-    while (hold_frames > 0) {
-        int16_t buffer[AUDIO_BUFFER * 2];
-        size_t n = hold_frames > AUDIO_BUFFER ? AUDIO_BUFFER : (size_t)hold_frames;
-        
-        adlib_getsample(buffer, (Bits)n);
-        if (audio_write(buffer, (int)n) < 0) {
-            perror("audio_write");
-            exit(1);
-        }
-        hold_frames -= n;
-    }
-
-    // 7. Key off
-    opl_note(0, note, 0, 0);
-
-    // 8. Audio loop: Release tail (500 ms)
-    uint64_t release_frames = ((uint64_t)500 * SAMPLE_RATE) / 1000;
-    while (release_frames > 0) {
-        int16_t buffer[AUDIO_BUFFER * 2];
-        size_t n = release_frames > AUDIO_BUFFER ? AUDIO_BUFFER : (size_t)release_frames;
-        
-        adlib_getsample(buffer, (Bits)n);
-        if (audio_write(buffer, (int)n) < 0) {
-            perror("audio_write");
-            exit(1);
-        }
-        release_frames -= n;
-    }
-    voices[0].active = 0;
+    for (i = 0; i < note_count; i++)
+        note_on(0, notes[i], 127);
+    render_samples((uint64_t)duration_ms * SAMPLE_RATE / 1000);
+    for (i = 0; i < note_count; i++)
+        note_off(0, notes[i]);
+    render_samples((uint64_t)500 * SAMPLE_RATE / 1000);
 }
 
 static int parse_hex_byte(char c) {
@@ -926,9 +1022,9 @@ static int parse_raw_hex(const char *str, uint8_t out[30]) {
 
 static void usage(const char *argv0) {
     fprintf(stderr,
-        "usage: %s song.mid [bank.bnk]\n"
-        "       %s [-b bank.bnk] song.mid\n"
-        "       %s [-b bank.bnk] -p prog [-n note[,note...]] [-d ms]\n"
+        "usage: %s song.mid [bank.bnk|bank.op3]\n"
+        "       %s [-b bank.bnk|.op3] song.mid\n"
+        "       %s [-b bank.bnk|.op3] -p prog [-n note[,note...]] [-d ms]\n"
         "       %s -r hex60 [-n note[,note...]] [-d ms]\n",
         argv0, argv0, argv0, argv0);
 }
@@ -1002,7 +1098,7 @@ int main(int argc, char **argv) {
         bnk_file = files[1];
 
     if (!have_raw) {
-        if (bnk_file ? load_bnk(bnk_file) < 0 : load_builtin_bank() < 0) {
+        if (bnk_file ? load_bank(bnk_file) < 0 : load_builtin_bank() < 0) {
             fprintf(stderr, "Could not load bank %s\n", bnk_file ? bnk_file : "(built-in)");
             return 1;
         }
@@ -1015,12 +1111,12 @@ int main(int argc, char **argv) {
     sigaction(SIGTERM, &sa, NULL);
 
     if (test_mode) {
-        uint8_t raw_inst[30];
+        INSTRUMENT inst;
 
         if (have_raw) {
-            memcpy(raw_inst, raw_data, 30);
+            bnk_to_instrument(raw_data, &inst);
         } else if (test_prog >= 0 && test_prog < bank.count) {
-            memcpy(raw_inst, bank.inst[test_prog].data, 30);
+            inst = bank.inst[test_prog];
         } else {
             fprintf(stderr, "Program %d not in bank %s (0..%d); use -p or -r\n",
                     test_prog, bnk_file ? bnk_file : "(built-in)", bank.count - 1);
@@ -1033,10 +1129,14 @@ int main(int argc, char **argv) {
         adlib_init(SAMPLE_RATE);
         adlib_write(0x105, 0x01); // OPL3 mode
 
+        memset(&bank, 0, sizeof bank);
+        bank.inst[0] = inst;
+        bank.count = 1;
+        bank.has_four_op = inst.four_op;
         if (chord_count > 0)
-            test_play_chord(raw_inst, chord_notes, chord_count, test_duration);
+            test_play_notes(chord_notes, chord_count, test_duration);
         else
-            test_play_instrument(raw_inst, test_note, test_duration);
+            test_play_notes(&test_note, 1, test_duration);
 
         finish_audio();
         return 0;

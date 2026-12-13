@@ -24,10 +24,15 @@ libraries below (all bundled) and your audio device.
 - MIDI file format 0, 1 and 2, also RIFF RMID (`.rmi`), MacBinary and
   files damaged by a text-mode transfer
 - Standard AdLib `.bnk` instrument banks (melodic and percussion)
+- Junglevision `.op3` banks (the Windows 9x OPL3 driver format), with
+  2- and 4-operator instruments and fixed-pitch drums; the format is
+  told by the file's content, not its name
 - Note on/off, program change, pitch bend, tempo changes
 - Controllers: 7 (volume), 11 (expression), 64 (sustain), 120/123 (all notes off)
 - Full 18-voice OPL3 polyphony (both register banks), with
-  least-recently-released voice stealing
+  least-recently-released voice stealing; a 4-operator note takes one of
+  the six OPL3 channel pairs, so a 4-operator bank has up to 6
+  4-operator voices plus 6 2-operator ones
 - Stereo panning via controller 10
 - PulseAudio/PipeWire (without libpulse), OSS `/dev/dsp` and TinyALSA
   output
@@ -46,8 +51,11 @@ libraries below (all bundled) and your audio device.
   resampler comes from the public-domain Opal by Shayde/Reality.
 - **Audio output** — [audio](https://github.com/realgraybox/audio):
   one file with PulseAudio/PipeWire, OSS and TinyALSA backends.
-- **Instrument banks** — standard AdLib BNK format, parsed directly into
-  OPL2 operator registers.
+- **Instrument banks** — AdLib BNK and Junglevision OP3, both turned into
+  OPL register values at load time. With a 4-operator instrument mop
+  puts a channel pair into 4-operator mode (register 104h) for the note,
+  and back to two 2-operator channels when the pair is needed for one.
+  Volume and velocity scale every operator that is heard (each carrier).
 
 ## Building
 
@@ -68,6 +76,7 @@ On i386 the Makefile links statically.
 # Play a MIDI file with an external instrument bank
 ./mop song.mid instruments.bnk
 ./mop -b instruments.bnk song.mid
+./mop -b fat4.op3 song.mid
 
 # Play a MIDI file using the built-in bank
 ./mop song.mid
@@ -94,7 +103,7 @@ On i386 the Makefile links statically.
 
 | Flag | Meaning |
 |------|---------|
-| `-b <file>` | Load instrument bank from a `.bnk` file (default: the built-in bank) |
+| `-b <file>` | Load instrument bank from a `.bnk` or `.op3` file (default: the built-in bank) |
 | `-p <n>` | Program (instrument) number from the bank |
 | `-r <hex>` | Raw 30-byte AdLib instrument definition (60 hex chars) |
 | `-n <note[,note...]>` | Note (or comma-separated chord) as a MIDI note number |
