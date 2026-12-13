@@ -28,7 +28,8 @@
 enum audio_backend {
 	AUDIO_BACKEND_NONE = 0,
     AUDIO_BACKEND_OSS,
-    AUDIO_BACKEND_TINYALSA
+    AUDIO_BACKEND_TINYALSA,
+    AUDIO_BACKEND_PULSE
 };
 
 /*
@@ -40,7 +41,25 @@ enum audio_backend {
 int  audio_init(int rate, int channels);
 int  audio_init_backend(enum audio_backend backend, int rate, int channels);
 int  audio_write(const int16_t *pcm, int samples);
-void audio_close(void);
+
+/*
+ * Frames written but not yet played - the output delay right now - in the
+ * caller's frames (at the rate given to audio_init), or -1 if the backend
+ * cannot tell (Pulse, for now). Coarse on many OSS drivers (updated once
+ * per fragment), so a caller that times pictures by it should smooth it.
+ */
+int  audio_queued_frames(void);
+
+/*
+ * The device's fragment (OSS) in the caller's frames, or 0 if unknown or not
+ * used. audio_queued_frames() can be up to this much too high, so a caller
+ * that keeps a little audio queued should keep this much more than it aims
+ * for.
+ */
+int  audio_fragment_frames(void);
+
+void audio_close(void);  /* plays out buffered audio, then closes */
+void audio_drop(void);   /* discards buffered audio, closes at once */
 
 enum audio_backend audio_get_backend(void);
 
