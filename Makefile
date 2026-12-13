@@ -28,7 +28,7 @@ MMIDI   = -DMM_NO_OSS -DMM_NO_REVERB -DMM_NO_CHORUS -DMM_NO_MODELS -DMAXVOICE=1
 
 CFLAGS  ?= -Os -std=gnu99 -Wall -Wextra -Wshadow -Wno-deprecated-declarations \
            -ffunction-sections -fdata-sections
-CPPFLAGS += -I./audio $(AUDIO) $(MMIDI)
+CPPFLAGS += -I. -I./audio $(AUDIO) $(MMIDI)
 
 LDFLAGS ?= $(STATIC) -Wl,--gc-sections,--sort-common,-s,-z,noexecstack
 LDLIBS  = -lm
