@@ -69,6 +69,9 @@ make AUDIO="-DAUDIO_HAVE_OSS -DAUDIO_HAVE_TINYALSA"
 With several backends, `audio_init()` tries them in the order Pulse,
 OSS, TinyALSA. See [audio/README.md](audio/README.md) for the card
 choice (`AUDIO_TINYALSA_CARD`, `AUDIO_OSS_DEVICE`) and Pulse settings.
+The Pulse stream buffer is 300 ms with a 20 ms server period, so that a
+busy desktop doesn't cause underruns; set `PULSE=...` to change it, e.g.
+`make PULSE="-DAUDIO_PULSE_LATENCY_MS=150 -DAUDIO_PULSE_PERIOD_MS=20"`.
 On i386 the Makefile links statically.
 
 ## Usage
