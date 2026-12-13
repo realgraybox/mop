@@ -22,13 +22,21 @@ endif
 # PipeWire over its socket, without libpulse, so a static build still works.
 AUDIO   ?= -DAUDIO_HAVE_PULSE -DAUDIO_HAVE_OSS -DAUDIO_HAVE_TINYALSA
 
+# Pulse buffer. The 50 ms default left mop at the edge of underruns: the
+# server keeps part of it, so a stall of 30 ms already ran the stream dry.
+# With a 20 ms server period ("early requests") the whole 300 ms is mop's
+# stream buffer, which rode out 200 ms stalls in tests. A music player
+# loses nothing by it: Ctrl-C discards the buffer (audio_drop).
+PULSE   ?= -DAUDIO_PULSE_LATENCY_MS=300 -DAUDIO_PULSE_PERIOD_MS=20 \
+           -DAUDIO_PULSE_APP_NAME='"mop"'
+
 # mmidi is used only as a MIDI file parser: leave out its OSS player,
 # effects, sample models and built-in bank, and keep one synth voice.
 MMIDI   = -DMM_NO_OSS -DMM_NO_REVERB -DMM_NO_CHORUS -DMM_NO_MODELS -DMAXVOICE=1
 
 CFLAGS  ?= -Os -std=gnu99 -Wall -Wextra -Wshadow -Wno-deprecated-declarations \
            -ffunction-sections -fdata-sections
-CPPFLAGS += -I. -I./audio $(AUDIO) $(MMIDI)
+CPPFLAGS += -I. -I./audio $(AUDIO) $(PULSE) $(MMIDI)
 
 LDFLAGS ?= $(STATIC) -Wl,--gc-sections,--sort-common,-s,-z,noexecstack
 LDLIBS  = -lm
