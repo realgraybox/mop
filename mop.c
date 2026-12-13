@@ -21,30 +21,32 @@
  */
 
 /*
- * opal2play.c
+ * mop.c
  *
- * Simple MIDI -> AdLib/OPL3 in OP3-mode player using opal-opl and OSS /dev/dsp or tinyalsa.
+ * Simple MIDI -> AdLib/OPL3 player using the Opal OPL3 emulator and
+ * PulseAudio/PipeWire, OSS /dev/dsp or TinyALSA output.
  * 
  * # Single note
- * ./opal2play -b mop.bnk -p 1 -n 60 -d 1500
- * ./opal2play -r 00000101030F050001030F000000000001040D0700020400000001010000 -n 60 -d 1500
+ * ./mop -b mop.bnk -p 1 -n 60 -d 1500
+ * ./mop -r 00000101030F050001030F000000000001040D0700020400000001010000 -n 60 -d 1500
  * 
  * where p is program (instrument),  n note and d duration, r is the 30 byte instruction
  * 
  * # C major chord (C4, E4, G4)
- * ./opal2play -b mop.bnk -p 1 -n "60,64,67" -d 1500
+ * ./mop -b mop.bnk -p 1 -n "60,64,67" -d 1500
  *
  * # G7 chord (G3, B3, D4, F4)
- * ./opal2play -b mop.bnk -p 1 -n "55,59,62,65" -d 1500
+ * ./mop -b mop.bnk -p 1 -n "55,59,62,65" -d 1500
  *
  * # Raw hex with chord
- * ./opal2play -r 00000101030F050001030F000000000001040D0700020400000001010000 -n "60,64,67" -d 1500
+ * ./mop -r 00000101030F050001030F000000000001040D0700020400000001010000 -n "60,64,67" -d 1500
  *
  * Usage:
- *     	opal2play song.mid [instruments.bnk]
+ *     	mop song.mid [instruments.bnk]
+ *     	mop -b instruments.bnk song.mid
  *
  * Supports:
- *     	MIDI format 0/1
+ *     	MIDI format 0/1/2, RIFF RMID
  *     	running status
  *     	note on/off
  *     	program change
@@ -60,8 +62,10 @@
  *
  * opal:
  * 	   	https://github.com/RealBitdancer/opal (MIT)
- * tml.h:
- * 		https://github.com/schellingb/TinySoundFont (MIT)
+ * mmidi (MIDI file parser):
+ * 		https://github.com/realgraybox/mmidi v2 (zlib)
+ * audio:
+ * 		https://github.com/realgraybox/audio
  */
 
 #include <stdio.h>
@@ -72,12 +76,9 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <math.h>
-#include <time.h>
-#include <sys/ioctl.h>
-#include <sys/soundcard.h>
+#include <signal.h>
 
-#define TML_IMPLEMENTATION
-#include "tml.h"
+#include "mmidi/mmidi.h"
 
 #include "opal/opal.h"
 #include "opal/opal.c"
@@ -122,22 +123,6 @@ static void adlib_getsample(int16_t *buf, Bits n) {
 #define PERC_BASE		163	// Percussion instruments start at this index in the bank
 #define SYNTH_CHANNELS 	2	// physical output is always stereo
 
-#define EV_NOTE_ON      1
-#define EV_NOTE_OFF     2
-#define EV_PROGRAM      3
-#define EV_CONTROL      4
-#define EV_PITCH        5
-#define EV_TEMPO        6
-
-typedef struct {
-    uint64_t tick;
-    uint8_t type;
-    uint8_t channel;
-    uint8_t a;
-    uint8_t b;
-    uint32_t tempo;
-} MIDI_EVENT;
-
 typedef struct {
     uint8_t data[30];
 } BNK_INSTRUMENT;
@@ -157,7 +142,6 @@ typedef struct {
     int prog;
 } VOICE;
 
-static MIDI_EVENT *events;
 static BANK bank;
 static VOICE voices[MAX_VOICES];
 
@@ -524,7 +508,7 @@ static void set_volume(int voice) {
     if (level > 63)
         level = 63;
 
-	adlib_write(CARR(voice, 0x40), ((car[0] & 3) << 6) | level);
+    adlib_write(CARR(voice, 0x40), ((car[0] & 3) << 6) | level);
 }
 
 // Voices
@@ -591,9 +575,9 @@ static void note_on(int channel, int note, int velocity) {
 		prog = percussion_program(note);
     } else {
         prog = program[channel];
-        if (prog >= bank.count)
-            prog = 0;
     }
+    if (prog >= bank.count)   /* a small bank may have no drums: keep voices[].prog valid */
+        prog = 0;
     load_opl_instrument(v, prog, channel);
 
     voices[v].active = 1;
@@ -654,35 +638,35 @@ static void set_pitch(int channel, int value) {
     }
 }
 
-static void process_event(const struct tml_message *m) {
-    int ch = m->channel;
-    if (ch > 15) return;
+/* one channel message from mmidi: status 0x80..0xEF, data bytes d1, d2 */
+static void process_event(int status, int d1, int d2) {
+    int ch = status & 15;
 
-    switch (m->type) {
-    case TML_NOTE_ON:
-        if (m->velocity)
-            note_on(ch, m->key, m->velocity);
+    switch (status & 0xf0) {
+    case 0x90:
+        if (d2)
+            note_on(ch, d1, d2);
         else
-            note_off(ch, m->key);
+            note_off(ch, d1);
         break;
-    case TML_NOTE_OFF:
-        note_off(ch, m->key);
+    case 0x80:
+        note_off(ch, d1);
         break;
-    case TML_PROGRAM_CHANGE:
+    case 0xc0:
         if (!is_percussion_channel(ch)) {
-            program[ch] = m->program;
+            program[ch] = (uint8_t)d1;
             if (program[ch] >= bank.count)
                 program[ch] = 0;
         }
         break;
-    case TML_CONTROL_CHANGE:
-        switch (m->control) {
-        case 7:  volume[ch] = m->control_value; break;
-        case 10: pan[ch] = m->control_value; break;
-        case 11: expression[ch] = m->control_value; break;
+    case 0xb0:
+        switch (d1) {
+        case 7:  volume[ch] = (uint8_t)d2; break;
+        case 10: pan[ch] = (uint8_t)d2; break;
+        case 11: expression[ch] = (uint8_t)d2; break;
         case 64:
-            sustain[ch] = m->control_value;
-            if (m->control_value < 64)
+            sustain[ch] = (uint8_t)d2;
+            if (d2 < 64)
                 release_sustain(ch);
             break;
         case 120:
@@ -691,8 +675,8 @@ static void process_event(const struct tml_message *m) {
             break;
         }
         break;
-    case TML_PITCH_BEND:
-        set_pitch(ch, m->pitch_bend);   // already 0..16383
+    case 0xe0:
+        set_pitch(ch, d1 | (d2 << 7));   /* 0..16383 */
         break;
     }
 }
@@ -713,23 +697,28 @@ static void init_state(void) {
     }
 }
 
+static volatile sig_atomic_t stop_requested;
+
+static void on_signal(int sig) {
+    (void)sig;
+    stop_requested = 1;
+}
+
 static void render_samples(uint64_t samples) {
-    while (samples) {
+    while (samples && !stop_requested) {
         int16_t buffer[AUDIO_BUFFER * 2];
         size_t n = samples > AUDIO_BUFFER ? AUDIO_BUFFER : (size_t)samples;
 
         adlib_getsample(buffer, n);
         if (audio_write(buffer, (int)n) < 0) {
             perror("audio_write");
+            audio_drop();
             exit(1);
         }
         samples -= n;
     }
 }
 
-#define MAX_F2_TRACKS 256
-static unsigned int track_boundary_ms[MAX_F2_TRACKS];
-static int track_boundary_count = 0;
 static void reset_channels(void) {
     int i;
     for (i = 0; i < MAX_VOICES; i++)
@@ -738,25 +727,31 @@ static void reset_channels(void) {
     init_state();            // program/volume/expression/sustain/pitch/pan back to defaults
 }
 
-static void play(tml_message *msg) {
-    uint64_t rendered = 0;
-    
-	int boundary_idx = 0;
-
-    for (; msg; msg = msg->next) {
-		while (boundary_idx < track_boundary_count && msg->time >= track_boundary_ms[boundary_idx]) {
-			reset_channels();
-			boundary_idx++;
-		}
-
-        uint64_t target = (uint64_t)msg->time * SAMPLE_RATE / 1000;
-        if (target > rendered) {
-            render_samples(target - rendered);
-            rendered = target;
-        }
-        process_event(msg);
+static void render_until(double seconds, uint64_t *rendered) {
+    uint64_t target = (uint64_t)(seconds * SAMPLE_RATE + 0.5);
+    if (target > *rendered) {
+        render_samples(target - *rendered);
+        *rendered = target;
     }
-    render_samples((uint64_t)SAMPLE_RATE * 2);   // release tails
+}
+
+/* play the events mmidi parsed: times are in seconds with tempo applied */
+static void play(mm_synth *song) {
+    uint64_t rendered = 0;
+    int i, n = mm_event_count(song);
+    mm_event e;
+
+    for (i = 0; i < n && !stop_requested; i++) {
+        if (mm_get_event(song, i, &e) < 0)
+            break;
+        render_until(e.time, &rendered);
+        if (e.status == 0xfe)            /* format 2: next sequence starts */
+            reset_channels();
+        else if (e.status < 0xf0)        /* 0xff = tempo, already applied */
+            process_event(e.status, e.d1, e.d2);
+    }
+    render_until(mm_song_length(song), &rendered);   /* to the end-of-track */
+    render_samples((uint64_t)SAMPLE_RATE * 2);       /* release tails */
 }
 
 static int parse_note_list(const char *str, int *notes, int max_notes) {
@@ -929,278 +924,147 @@ static int parse_raw_hex(const char *str, uint8_t out[30]) {
     return 0;
 }
 
-// Function that finds the raw MIDI data inside a RIFF container
-unsigned char* unwrap_riff_midi(unsigned char* data, unsigned int* size) {
+static void usage(const char *argv0) {
+    fprintf(stderr,
+        "usage: %s song.mid [bank.bnk]\n"
+        "       %s [-b bank.bnk] song.mid\n"
+        "       %s [-b bank.bnk] -p prog [-n note[,note...]] [-d ms]\n"
+        "       %s -r hex60 [-n note[,note...]] [-d ms]\n",
+        argv0, argv0, argv0, argv0);
+}
 
-    if (*size < 20) return data;
+static int load_builtin_bank(void) {
+    size_t size = (size_t)(_binary_mop_bnk_end - _binary_mop_bnk_start);
+    return load_bnk_memory(_binary_mop_bnk_start, size);
+}
 
-
-    if (memcmp(data, "RIFF", 4) == 0 && memcmp(data + 8, "RMID", 4) == 0){
-        unsigned int offset = 12;
-        
-        while (offset + 8 < *size) {
-            unsigned int chunk_size = data[offset + 4] | 
-                                      (data[offset + 5] << 8) | 
-                                      (data[offset + 6] << 16) | 
-                                      (data[offset + 7] << 24);
-            
-            if (memcmp(data + offset, "data", 4) == 0) {
-                if (offset + 8 + chunk_size <= *size) {
-                    *size = chunk_size;
-                    return data + offset + 8;
-                }
-            }
-            offset += 8 + ((chunk_size + 1) & ~1);
-        }
-    }
-    return data;
+static void finish_audio(void) {
+    if (stop_requested)
+        audio_drop();    /* Ctrl-C: stop now, don't play out the buffer */
+    else
+        audio_close();
 }
 
 // Main
 int main(int argc, char **argv) {
-	
-	int chord_notes[9];
-	int chord_count = 0;
-	
-	int test_mode = 0;
+    int chord_notes[MAX_VOICES];
+    int chord_count = 0;
+    int test_mode = 0;
     int test_note = 60;        // Default Middle C (C4)
     int test_duration = 1000;  // 1 second sustain
     int test_prog = -1;
     const char *bnk_file = NULL;
+    const char *files[2];
+    int nfiles = 0;
     uint8_t raw_data[30];
     int have_raw = 0;
+    struct sigaction sa;
+    int i;
 
-    // Check for CLI testing flags
-    for (int i = 1; i < argc; i++) {
-		if (!strcmp(argv[i], "-n") && i + 1 < argc) {
-			const char *arg = argv[++i];
-			
-			// Check if it's a chord (contains comma) or single note
-			if (strchr(arg, ',')) {
-				chord_count = parse_note_list(arg, chord_notes, 9);
-			} else {
-				test_note = atoi(arg);
-				chord_count = 0; // Single note mode
-			}
-			test_mode = 1;
-			
-		} else if (!strcmp(argv[i], "-d") && i + 1 < argc) {
-			test_duration = atoi(argv[++i]);
-			test_mode = 1;
-			
-		} else if (!strcmp(argv[i], "-p") && i + 1 < argc) {
-			test_prog = atoi(argv[++i]);
-			test_mode = 1;
-			
-		} else if (!strcmp(argv[i], "-b") && i + 1 < argc) {
-			bnk_file = argv[++i];
-			test_mode = 1;
-			
-		} else if (!strcmp(argv[i], "-r") && i + 1 < argc) {
-			if (parse_raw_hex(argv[++i], raw_data) == 0) {
-				have_raw = 1;
-				test_mode = 1;
-			} else {
-				fprintf(stderr, "Invalid hex string (must be 60 hex characters for 30 bytes)\n");
-				return 1;
-			}
-		}
-	}
-    
-	if (test_mode) {
-		if (audio_init(SAMPLE_RATE, 2) < 0) {
-			fprintf(stderr, "Unable to initialize audio\n");
-			return 1;
-		}
-		adlib_init(SAMPLE_RATE);
-		adlib_write(0x105, 0x01); // OPL3 mode
+    for (i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "-n") && i + 1 < argc) {
+            const char *arg = argv[++i];
+            if (strchr(arg, ',')) {
+                chord_count = parse_note_list(arg, chord_notes, MAX_VOICES);
+            } else {
+                test_note = atoi(arg);
+                chord_count = 0; // Single note mode
+            }
+            test_mode = 1;
+        } else if (!strcmp(argv[i], "-d") && i + 1 < argc) {
+            test_duration = atoi(argv[++i]);
+            test_mode = 1;
+        } else if (!strcmp(argv[i], "-p") && i + 1 < argc) {
+            test_prog = atoi(argv[++i]);
+            test_mode = 1;
+        } else if (!strcmp(argv[i], "-b") && i + 1 < argc) {
+            bnk_file = argv[++i];
+        } else if (!strcmp(argv[i], "-r") && i + 1 < argc) {
+            if (parse_raw_hex(argv[++i], raw_data) < 0) {
+                fprintf(stderr, "Invalid hex string (must be 60 hex characters for 30 bytes)\n");
+                return 1;
+            }
+            have_raw = 1;
+            test_mode = 1;
+        } else if (argv[i][0] == '-' || nfiles == 2) {
+            usage(argv[0]);
+            return 1;
+        } else {
+            files[nfiles++] = argv[i];
+        }
+    }
 
-		if (have_raw || (bnk_file && test_prog >= 0)) {
-			uint8_t raw_inst[30];
-			if (have_raw) {
-				memcpy(raw_inst, raw_data, 30);
-			} else {
-				if (load_bnk(bnk_file) < 0 || test_prog >= bank.count) {
-					fprintf(stderr, "Could not load program %d from bank %s\n", test_prog, bnk_file);
-					audio_close();
-					return 1;
-				}
-				memcpy(raw_inst, bank.inst[test_prog].data, 30);
-			}
+    if (test_mode ? nfiles != 0 : (nfiles < 1 || (nfiles == 2 && bnk_file))) {
+        usage(argv[0]);
+        return 1;
+    }
+    if (!test_mode && nfiles == 2)
+        bnk_file = files[1];
 
-			if (chord_count > 0) {
-				test_play_chord(raw_inst, chord_notes, chord_count, test_duration);
-			} else {
-				// Single note fallback
-				test_play_instrument(raw_inst, test_note, test_duration);
-			}
-		}
+    if (!have_raw) {
+        if (bnk_file ? load_bnk(bnk_file) < 0 : load_builtin_bank() < 0) {
+            fprintf(stderr, "Could not load bank %s\n", bnk_file ? bnk_file : "(built-in)");
+            return 1;
+        }
+    }
 
-		audio_close();
-		return 0;
-    } else {
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_signal;
+    sa.sa_flags = SA_RESETHAND;     /* a second Ctrl-C kills at once */
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
 
-	if (argc < 2 || argc > 3) {
-		fprintf(stderr,	"usage: %s file.mid [instruments.bnk]\n", argv[0]);
-		return 1;
-	}
+    if (test_mode) {
+        uint8_t raw_inst[30];
 
-	if (argc == 3) {
-		if (load_bnk(argv[2]) < 0) {
-			fprintf(stderr, "Could not load bank %s\n", argv[2]);
-			return 1;
-		}
-	} else {
-		size_t size;
-		size = (size_t)(_binary_mop_bnk_end - _binary_mop_bnk_start);
+        if (have_raw) {
+            memcpy(raw_inst, raw_data, 30);
+        } else if (test_prog >= 0 && test_prog < bank.count) {
+            memcpy(raw_inst, bank.inst[test_prog].data, 30);
+        } else {
+            fprintf(stderr, "Program %d not in bank %s (0..%d); use -p or -r\n",
+                    test_prog, bnk_file ? bnk_file : "(built-in)", bank.count - 1);
+            return 1;
+        }
+        if (audio_init(SAMPLE_RATE, 2) < 0) {
+            fprintf(stderr, "Unable to initialize audio\n");
+            return 1;
+        }
+        adlib_init(SAMPLE_RATE);
+        adlib_write(0x105, 0x01); // OPL3 mode
 
-		if (load_bnk_memory(_binary_mop_bnk_start, size) < 0) {
-			fprintf(stderr, "Could not load internal bank\n");
-			return 1;
-		}
-	}
-	// RIFF (little-endian) data guard
-	FILE* f = fopen(argv[1], "rb");
-	if (!f) {
-		fprintf(stderr, "Could not open file %s\n", argv[1]);
-		return 1;
-	}
-	fseek(f, 0, SEEK_END);
-	unsigned int file_size = ftell(f);
-	fseek(f, 0, SEEK_SET);
+        if (chord_count > 0)
+            test_play_chord(raw_inst, chord_notes, chord_count, test_duration);
+        else
+            test_play_instrument(raw_inst, test_note, test_duration);
 
-	unsigned char* file_buffer = (unsigned char*)malloc(file_size);
-	if (!file_buffer) {
-		fprintf(stderr, "Could not allocate memory.\n");
-		fclose(f);
-		return 1;
-	}
+        finish_audio();
+        return 0;
+    }
 
-	size_t bytes_read = fread(file_buffer, 1, file_size, f);
-	fclose(f);
-	
-	if (bytes_read != file_size) {
-		fprintf(stderr, "Could not read the entire file (read %zu of %u bytes).\n", bytes_read, file_size);
-		free(file_buffer);
-		return 1;
-	}
+    /* MIDI file: format 0/1/2, RIFF RMID, MacBinary and text-damaged files
+       are all handled by mmidi. Only its parser is used: mop never calls
+       mm_render(), so mmidi's synthesizer is dropped by --gc-sections. */
+    mm_synth *song = mm_create(SAMPLE_RATE);
+    if (!song || mm_load_file(song, files[0]) < 0) {
+        fprintf(stderr, "Could not load MIDI file %s\n", files[0]);
+        mm_free(song);
+        return 1;
+    }
 
-	// RMID-unpack
-	unsigned int midi_size = file_size;
-	unsigned char* raw_midi_ptr = unwrap_riff_midi(file_buffer, &midi_size);
-	
-	tml_message* song = NULL;
-
-	// check MIDI format and read
-	if (midi_size >= 14 && memcmp(raw_midi_ptr, "MThd", 4) == 0)  {
-		unsigned short midi_format = (raw_midi_ptr[8] << 8) | raw_midi_ptr[9];
-		unsigned short tracks = (raw_midi_ptr[10] << 8) | raw_midi_ptr[11];
-
-		if (midi_format > 2) {
-			fprintf(stderr, "%s: MIDI format %u unsupported\n", argv[1], midi_format);
-			free(file_buffer);
-			return 1;
-		}
-
-		if (midi_format == 2) {
-			unsigned char* track_ptr = raw_midi_ptr + 14;
-			unsigned int accumulated_time_ms = 0;
-			tml_message* last_msg = NULL;
-
-			// We create a temporary buffer for a valid 1-track MIDI file in memory
-			// A MThd header (14 bytes) + a MTrk spor
-			unsigned char* tmp_midi = (unsigned char*)malloc(midi_size);
-			if (!tmp_midi) {
-				fprintf(stderr, "Could not allocate temporary memory for Format 2.\n");
-				free(file_buffer);
-				return 1;
-			}
-
-			// Copy the original MThd header into our temporary buffer
-			memcpy(tmp_midi, raw_midi_ptr, 14);
-			// Force the format to be Format 1 (or 0) and the number of tracks to be 1
-			tmp_midi[8] = 0; tmp_midi[9] = 1;   // Format 1
-			tmp_midi[10] = 0; tmp_midi[11] = 1; // 1 Track
-
-			for (unsigned short i = 0; i < tracks; i++) {
-				if (track_ptr + 8 > raw_midi_ptr + midi_size) break;
-				if (memcmp(track_ptr, "MTrk", 4) != 0) break;
-
-				unsigned int track_len = (track_ptr[4] << 24) | (track_ptr[5] << 16) | 
-				                         (track_ptr[6] << 8)  | track_ptr[7];
-				
-				if (track_ptr + 8 + track_len > raw_midi_ptr + midi_size) break;
-
-				// Copy the track into the temporary MIDI file right after the header
-				memcpy(tmp_midi + 14, track_ptr, 8 + track_len);
-				unsigned int tmp_midi_size = 14 + 8 + track_len;
-
-				// Let tml.h load this single track
-				tml_message* track_song = tml_load_memory(tmp_midi, tmp_midi_size);
-
-				if (track_song) {
-					tml_message* curr = track_song;
-					tml_message* prev = NULL;
-
-					// Add the accumulated time from the previous tracks to all events in this track
-					while (curr) {
-						curr->time += accumulated_time_ms;
-						prev = curr;
-						curr = curr->next;
-					}
-
-					if (prev) {
-						accumulated_time_ms = prev->time;
-						if (track_boundary_count < MAX_F2_TRACKS)
-							track_boundary_ms[track_boundary_count++] = accumulated_time_ms;
-					}
-
-					// Chain the track together with the main list (song)
-					if (!song) {
-						song = track_song;
-					} else if (last_msg) {
-						last_msg->next = track_song;
-					}
-					
-					if (prev) {
-						last_msg = prev;
-					}
-				}
-
-				// Go to the next track in the original file
-				track_ptr += 8 + track_len;
-			}
-
-			free(tmp_midi);
-		} 
-		else {
-			// --- FORMAT 0 and 1 PROCESSING (Standard tml.h loading) ---
-			song = tml_load_memory(raw_midi_ptr, midi_size);
-		}
-	}
-	free(file_buffer);
-
-	if (!song) {
-		fprintf(stderr, "Could not load MIDI data.\n");
-		return 1;
-	}
-	
     if (audio_init(SAMPLE_RATE, 2) < 0) {
-		fprintf(stderr, "Unable to initialize audio\n");
-		return 1;
-	}
+        fprintf(stderr, "Unable to initialize audio\n");
+        mm_free(song);
+        return 1;
+    }
 
     init_state();
-
     adlib_init(SAMPLE_RATE);
-	adlib_write(0x105, 0x01);
+    adlib_write(0x105, 0x01);
 
     play(song);
 
-    audio_close();
-    free(events);
-    tml_free(song);
-	free(file_buffer);   //RIFF (little-endian) 
+    finish_audio();
+    mm_free(song);
     return 0;
-	}	
 }
