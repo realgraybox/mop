@@ -1098,6 +1098,17 @@ int pcm_start(struct pcm *pcm)
  * @return On success, zero; on failure, a negative number.
  * @ingroup libtinyalsa-pcm
  */
+/* Block until all queued frames have played (added; as in tinyalsa 2.x). */
+int pcm_drain(struct pcm *pcm)
+{
+    if (ioctl(pcm->fd, SNDRV_PCM_IOCTL_DRAIN) < 0)
+        return oops(pcm, errno, "cannot drain channel");
+
+    pcm->prepared = 0;
+    pcm->running = 0;
+    return 0;
+}
+
 int pcm_stop(struct pcm *pcm)
 {
     if (ioctl(pcm->fd, SNDRV_PCM_IOCTL_DROP) < 0)
