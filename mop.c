@@ -81,8 +81,7 @@
 
 #include "mmidi/mmidi.h"
 
-#include "opal/opal.h"
-#include "opal/opal.c"
+#include "opal/opal.h"   /* opal/opal.c is built on its own, at -O2 (Makefile) */
 
 typedef int Bits;
 
