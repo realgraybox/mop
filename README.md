@@ -47,9 +47,13 @@ libraries below (all bundled) and your audio device.
   the events, sorted and with tempo applied, with `mm_get_event()`. mop
   never calls mmidi's synthesizer, so the linker drops it and only the
   parser (about 4 KB) ends up in the binary.
-- **FM synthesis** — [Opal](https://github.com/RealBitdancer/opal) 4.0.0,
-  a cycle-accurate OPL2/OPL3 (YMF262) emulator in C11. MIT; its output
-  resampler comes from the public-domain Opal by Shayde/Reality.
+- **FM synthesis** — [Opal](https://github.com/RealBitdancer/opal) 2.0.2,
+  a cycle-accurate OPL2/OPL3 (YMF262) emulator in C11. The C port is
+  MIT; the emulation core is the public-domain Opal by Shayde/Reality.
+  Opal 3.0 and later are a rewrite: with mop's register writes it sounds
+  the same (4-operator instruments included) but runs about 1.4 times
+  as many instructions, which on one older machine took mop from 6% to
+  21% CPU. So mop stays on 2.0.2.
 - **Audio output** — [audio](https://github.com/realgraybox/audio):
   one file with PulseAudio/PipeWire, OSS and TinyALSA backends.
 - **Instrument banks** — AdLib BNK and Junglevision OP3, both turned into
