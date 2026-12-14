@@ -38,9 +38,8 @@ CFLAGS  ?= -Os -std=gnu99 -Wall -Wextra -Wshadow -Wno-deprecated-declarations \
            -ffunction-sections -fdata-sections
 CPPFLAGS += -I. -I./audio $(AUDIO) $(PULSE) $(MMIDI)
 
-# Opal is compiled on its own at -O2: Opal 4 is many small functions per
-# operator per sample, and at -Os they are not inlined, which made it
-# take 1.7 times as long (more on slow 32-bit machines).
+# Opal is compiled on its own at -O2: it runs for every sample, and on
+# 32-bit x86 -O2 renders about 25% faster than -Os for 3 KB more code.
 OPAL_CFLAGS ?= -O2
 
 LDFLAGS ?= $(STATIC) -Wl,--gc-sections,--sort-common,-s,-z,noexecstack
