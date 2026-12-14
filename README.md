@@ -111,6 +111,7 @@ On i386 the Makefile links statically.
 
 | Flag | Meaning |
 |------|---------|
+| `-w <file>` | Write a WAV file (`-` = stdout) instead of playing, as fast as the machine renders |
 | `-b <file>` | Load instrument bank from a `.bnk` or `.op3` file (default: the built-in bank) |
 | `-p <n>` | Program (instrument) number from the bank |
 | `-r <hex>` | Raw 30-byte AdLib instrument definition (60 hex chars) |

@@ -915,6 +915,72 @@ static void init_state(void) {
 
 static volatile sig_atomic_t stop_requested;
 
+/*
+ * -w file: write a 16-bit stereo WAV file instead of playing, as fast as
+ * the machine renders. The sizes in the header are filled in at the end;
+ * on a pipe or /dev/null they stay at their maximum.
+ */
+static FILE *wav_fp;
+static uint32_t wav_bytes;
+
+static void put32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+
+static void wav_header(uint32_t data_bytes) {
+    uint8_t h[44];
+    memcpy(h, "RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x02\0", 24);
+    put32(h + 24, SAMPLE_RATE);
+    put32(h + 28, SAMPLE_RATE * 4);
+    memcpy(h + 32, "\x04\0\x10\0data", 8);
+    put32(h + 40, data_bytes);
+    put32(h + 4, data_bytes + 36 < data_bytes ? 0xffffffffu : data_bytes + 36);
+    fwrite(h, 1, sizeof h, wav_fp);
+}
+
+static int output_open(const char *wav) {
+    if (!wav)
+        return audio_init(SAMPLE_RATE, 2);
+    wav_fp = !strcmp(wav, "-") ? stdout : fopen(wav, "wb");
+    if (!wav_fp) {
+        perror(wav);
+        return -1;
+    }
+    wav_header(0xffffffffu - 36);
+    return 0;
+}
+
+static int output_write(const int16_t *buf, int frames) {
+    size_t i, n = (size_t)frames * 2;
+    uint8_t le[AUDIO_BUFFER * 4];
+
+    if (!wav_fp)
+        return audio_write(buf, frames);
+    for (i = 0; i < n; i++) {           /* WAV is little-endian */
+        le[2 * i] = (uint8_t)buf[i];
+        le[2 * i + 1] = (uint8_t)((uint16_t)buf[i] >> 8);
+    }
+    if (fwrite(le, 2, n, wav_fp) != n)
+        return -1;
+    wav_bytes += (uint32_t)(n * 2);
+    return frames;
+}
+
+static void output_close(int drop) {
+    if (!wav_fp) {
+        if (drop)
+            audio_drop();
+        else
+            audio_close();
+        return;
+    }
+    if (wav_fp != stdout && fseek(wav_fp, 0, SEEK_SET) == 0)
+        wav_header(wav_bytes);
+    if (wav_fp != stdout)
+        fclose(wav_fp);
+    wav_fp = NULL;
+}
+
 static void on_signal(int sig) {
     (void)sig;
     stop_requested = 1;
@@ -926,9 +992,9 @@ static void render_samples(uint64_t samples) {
         size_t n = samples > AUDIO_BUFFER ? AUDIO_BUFFER : (size_t)samples;
 
         adlib_getsample(buffer, n);
-        if (audio_write(buffer, (int)n) < 0) {
-            perror("audio_write");
-            audio_drop();
+        if (output_write(buffer, (int)n) < 0) {
+            perror(wav_fp ? "write" : "audio_write");
+            output_close(1);
             exit(1);
         }
         samples -= n;
@@ -1022,9 +1088,10 @@ static int parse_raw_hex(const char *str, uint8_t out[30]) {
 static void usage(const char *argv0) {
     fprintf(stderr,
         "usage: %s song.mid [bank.bnk|bank.op3]\n"
-        "       %s [-b bank.bnk|.op3] song.mid\n"
-        "       %s [-b bank.bnk|.op3] -p prog [-n note[,note...]] [-d ms]\n"
-        "       %s -r hex60 [-n note[,note...]] [-d ms]\n",
+        "       %s [-b bank.bnk|.op3] [-w out.wav] song.mid\n"
+        "       %s [-b bank.bnk|.op3] [-w out.wav] -p prog [-n note[,note...]] [-d ms]\n"
+        "       %s [-w out.wav] -r hex60 [-n note[,note...]] [-d ms]\n"
+        "  -w file  write a WAV file (- = stdout) instead of playing\n",
         argv0, argv0, argv0, argv0);
 }
 
@@ -1034,10 +1101,7 @@ static int load_builtin_bank(void) {
 }
 
 static void finish_audio(void) {
-    if (stop_requested)
-        audio_drop();    /* Ctrl-C: stop now, don't play out the buffer */
-    else
-        audio_close();
+    output_close(stop_requested);   /* Ctrl-C: stop now, don't play out the buffer */
 }
 
 // Main
@@ -1049,6 +1113,7 @@ int main(int argc, char **argv) {
     int test_duration = 1000;  // 1 second sustain
     int test_prog = -1;
     const char *bnk_file = NULL;
+    const char *wav_file = NULL;
     const char *files[2];
     int nfiles = 0;
     uint8_t raw_data[30];
@@ -1072,6 +1137,8 @@ int main(int argc, char **argv) {
         } else if (!strcmp(argv[i], "-p") && i + 1 < argc) {
             test_prog = atoi(argv[++i]);
             test_mode = 1;
+        } else if (!strcmp(argv[i], "-w") && i + 1 < argc) {
+            wav_file = argv[++i];
         } else if (!strcmp(argv[i], "-b") && i + 1 < argc) {
             bnk_file = argv[++i];
         } else if (!strcmp(argv[i], "-r") && i + 1 < argc) {
@@ -1121,8 +1188,8 @@ int main(int argc, char **argv) {
                     test_prog, bnk_file ? bnk_file : "(built-in)", bank.count - 1);
             return 1;
         }
-        if (audio_init(SAMPLE_RATE, 2) < 0) {
-            fprintf(stderr, "Unable to initialize audio\n");
+        if (output_open(wav_file) < 0) {
+            fprintf(stderr, wav_file ? "Unable to open %s\n" : "Unable to initialize audio\n", wav_file);
             return 1;
         }
         adlib_init(SAMPLE_RATE);
@@ -1151,8 +1218,8 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    if (audio_init(SAMPLE_RATE, 2) < 0) {
-        fprintf(stderr, "Unable to initialize audio\n");
+    if (output_open(wav_file) < 0) {
+        fprintf(stderr, wav_file ? "Unable to open %s\n" : "Unable to initialize audio\n", wav_file);
         mm_free(song);
         return 1;
     }
