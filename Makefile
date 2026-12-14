@@ -38,12 +38,18 @@ CFLAGS  ?= -Os -std=gnu99 -Wall -Wextra -Wshadow -Wno-deprecated-declarations \
            -ffunction-sections -fdata-sections
 CPPFLAGS += -I. -I./audio $(AUDIO) $(PULSE) $(MMIDI)
 
+# Opal is compiled on its own at -O2: Opal 4 is many small functions per
+# operator per sample, and at -Os they are not inlined, which made it
+# take 1.7 times as long (more on slow 32-bit machines).
+OPAL_CFLAGS ?= -O2
+
 LDFLAGS ?= $(STATIC) -Wl,--gc-sections,--sort-common,-s,-z,noexecstack
 LDLIBS  = -lm
 
 TARGET  = mop
 BANK    = mop.bnk
 BANKOBJ = mop_bnk.o
+OPALOBJ = mop_opal.o
 
 SRCS    = mop.c audio/audio.c audio/pcm.c mmidi/mmidi.c mmidi/mmmodel.c
 HDRS    = audio/audio.h audio/pcm.h mmidi/mmidi.h mmidi/mmmodel.h opal/opal.h opal/opal.c
@@ -52,8 +58,11 @@ HDRS    = audio/audio.h audio/pcm.h mmidi/mmidi.h mmidi/mmmodel.h opal/opal.h op
 
 all: $(TARGET)
 
-$(TARGET): $(SRCS) $(HDRS) $(BANKOBJ)
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $(SRCS) $(BANKOBJ) $(LDLIBS)
+$(TARGET): $(SRCS) $(HDRS) $(BANKOBJ) $(OPALOBJ)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $(SRCS) $(OPALOBJ) $(BANKOBJ) $(LDLIBS)
+
+$(OPALOBJ): opal/opal.c opal/opal.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(OPAL_CFLAGS) -c -o $@ opal/opal.c
 
 # The symbol names (_binary_mop_bnk_start/_end) come from the input file
 # name, not the output name.
