@@ -38,9 +38,9 @@ CFLAGS  ?= -Os -std=gnu99 -Wall -Wextra -Wshadow -Wno-deprecated-declarations \
            -ffunction-sections -fdata-sections
 CPPFLAGS += -I. -I./audio $(AUDIO) $(PULSE) $(MMIDI)
 
-# Opal is compiled on its own at -O2: it runs for every sample, and on
-# 32-bit x86 -O2 renders about 25% faster than -Os for 3 KB more code.
-OPAL_CFLAGS ?= -O2
+# Opal can be compiled on its own at -O2: it runs for every sample, and on
+# 32-bit x86 -O2 renders about 25% faster than -Os for 3 KB more code. Default is -Os.
+OPAL_CFLAGS ?= -Os
 
 LDFLAGS ?= $(STATIC) -Wl,--gc-sections,--sort-common,-s,-z,noexecstack
 LDLIBS  = -lm
